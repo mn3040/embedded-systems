@@ -10,10 +10,9 @@ This project uses an Adafruit Circuit Playground to detect Parkinsonian tremors 
 # Instructions
 1. Setup the development environment:
    - Install the required libraries in the Arduino IDE.
-2. Configure the code:
-   - Change `SAMPLE_SIZE` to `64` to ensure the code is fully functional.
-3. Load and upload the code to the Circuit Playground.
-4. Operating Instructions:
+2. Load and upload the code to the Circuit Playground.
+   - `SAMPLE_SIZE` is set to `64` so the FFT buffers fit in the ATmega32U4's 2.5 KB of RAM; no code changes are needed.
+3. Operating Instructions:
    - Turn the switch on to start data collection (beep sound).
    - Turn the switch off to stop data collection (different beep sound).
    - Visual feedback for tremor detection using NeoPixels and audio feedback.
