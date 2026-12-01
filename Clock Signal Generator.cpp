@@ -14,17 +14,17 @@ void updateLEDs(uint8_t Percent) {
     PORTD |= (1 << 7);
     PORTB &= ~(1 << 5);
     PORTD &= ~(1 << 3);
-  } else if (25 < Percent && Percent < 50) {
+  } else if (Percent < 50) {
     // turning on pin 9 and turn off pins 6 and TX (D3)
     PORTB |= (1 << 5);
     PORTD &= ~(1 << 7);
     PORTD &= ~(1 << 3);
-  } else if (50 < Percent && Percent < 75) {
+  } else if (Percent < 75) {
     // turning on pin TX (D3) and turn off pins 6 and 9
     PORTD |= (1 << 3);
     PORTB &= ~(1 << 5);
     PORTD &= ~(1 << 7);
-  } else if (75 < Percent) {
+  } else {
     // turning on all pins
     PORTD |= (1 << 3);
     PORTB |= (1 << 5);
@@ -46,41 +46,44 @@ void SetupTimerPWM() {
   // setting Pad #10 as output for PWM
   DDRB |= (1 << 6);
 
-  // set up Timer 1 for Fast PWM mode
-  TCCR1A |= (1 << WGM11) | (1 << WGM10) | (1 << COM1B1);
-  TCCR1B |= (1 << WGM13) | (1 << WGM12) | (1 << CS10);
+  // set up Timer 1 for Fast PWM mode 15 (TOP = OCR1A), non-inverting on OC1B, no prescaler.
+  // Assign (=) rather than OR (|=): the Arduino core's init() already configured Timer 1
+  // with a /64 prescaler, and OR-ing would leave CS11 set and run the timer 64x slower.
+  TCCR1A = (1 << WGM11) | (1 << WGM10) | (1 << COM1B1);
+  TCCR1B = (1 << WGM13) | (1 << WGM12) | (1 << CS10);
 
-  // set frequency to 1kHz
-  OCR1A = 8000; // set top value for PWM frequency
-  OCR1B = 4000; // set compare value for 50% duty cycle
+  // set frequency to 1kHz: f = F_CPU / (TOP + 1) -> TOP = 16000000 / 1000 - 1 = 15999
+  OCR1A = 15999; // set top value for PWM frequency
+  OCR1B = 8000;  // set compare value for 50% duty cycle
 }
 
 // setup ADC for reading potentiometer value
 void setupADC() {
-  // set Pad #12 as input for ADC because it is associated with ADC channel 1
+  // set Pad #12 (PD6) as input for ADC because it is ADC channel 9 (MUX5 + MUX0)
   // and it is easily accessible
   DDRD &= ~(1 << 6);
 
-  // make ADC use AVcc as reference, chose channel 1 (pin 12)
+  // make ADC use AVcc as reference, MUX[4:0] = 00001 (with MUX5 below -> ADC9, pin 12)
   ADMUX = (1 << REFS0) | 1;
 
   // turn on ADC, start conversion, enable auto trigger, set prescaler to 128
   ADCSRA = (1 << ADEN) | (1 << ADATE) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0);
 
-  // turn off digital input buffers on ADC pins
-  DIDR0 = 0;
-  DIDR1 = 0;
+  // turn off the digital input buffer on the ADC9 pin (writing 0 would turn it ON)
+  DIDR2 |= (1 << ADC9D);
 
-  // turn on high speed mode
+  // turn on high speed mode, select ADC9 (MUX5), free-running trigger (ADTS = 0)
   ADCSRB = (1 << ADHSM) | (1 << MUX5);
 
   // start the first conversion
   ADCSRA |= (1 << ADSC);
 }
 
-uint8_t translateADCtoFreq(uint16_t ADCval) {
+uint16_t translateADCtoFreq(uint16_t ADCval) {
   // converting ADC into frequency
-  uint8_t freqInHz = ((ADCval * 3000) / 1023) + 1000;
+  // (32-bit math: 1023 * 3000 overflows the 16-bit int on AVR, and the result
+  //  1000-4000 does not fit in a uint8_t)
+  uint16_t freqInHz = (uint16_t)(((uint32_t)ADCval * 3000UL) / 1023UL) + 1000;
 
   // makes sure that the frequency remains within 1kHz-4kHz range
   if (freqInHz < 1000) {
@@ -94,8 +97,13 @@ uint8_t translateADCtoFreq(uint16_t ADCval) {
 
 // set PWM frequency while maintaining 50% duty cycle
 void SetPWMFreq(uint16_t freqInHz) {
-  // calculate OCR value for desired frequency
-  uint16_t ocrValue = (F_CPU / (2UL * 1 * freqInHz)) - 1;
+  if (freqInHz == 0) {
+    freqInHz = 1;
+  }
+
+  // calculate OCR value for desired frequency (Fast PWM, prescaler 1: f = F_CPU / (TOP + 1))
+  // done in 32 bits so the range check below can actually catch values above 0xFFFF
+  uint32_t ocrValue = (F_CPU / (uint32_t)freqInHz) - 1;
 
   // makes sure that the ocrValue remains within range
   if (ocrValue > 0xFFFF) {
@@ -104,21 +112,25 @@ void SetPWMFreq(uint16_t freqInHz) {
     ocrValue = 1;
   }
 
-  // updating OCR1A to change the frequency and OCR1A to maintain 50% duty cycle
-  OCR1A = ocrValue;
-  OCR1B = ocrValue / 2;
+  // updating OCR1A to change the frequency and OCR1B to maintain 50% duty cycle
+  OCR1A = (uint16_t)ocrValue;
+  OCR1B = (uint16_t)((ocrValue + 1) / 2);
 }
 
 void setup() {
+  Serial.begin(9600);
   SetupLEDs();
   SetupTimerPWM();
   setupADC();
 }
 
 void loop() {
-  SetPWMFreq(translateADCtoFreq(ADCW));
-  updateLEDs(ADCW / 10.23); // ADCW ranges from 0 to 1023 so convert from 0-100%
-  // printing the ADC value
-  Serial.println(ADCW / 10.23);
+  uint16_t adc = ADCW; // read the ADC once so every use below sees the same sample
+  uint8_t percent = (uint8_t)(((uint32_t)adc * 100UL) / 1023UL); // 0-1023 -> 0-100%
+
+  SetPWMFreq(translateADCtoFreq(adc));
+  updateLEDs(percent);
+  // printing the ADC value as a percentage
+  Serial.println(percent);
   delay(100); // Update 10 times a second
 }
