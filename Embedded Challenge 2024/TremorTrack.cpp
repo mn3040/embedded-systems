@@ -260,4 +260,4 @@ void displaySeverity(int severity) {
 
   delay(500);
   CircuitPlayground.clearPixels();
-}
+}

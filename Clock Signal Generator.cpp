@@ -133,4 +133,4 @@ void loop() {
   // printing the ADC value as a percentage
   Serial.println(percent);
   delay(100); // Update 10 times a second
-}
+}
