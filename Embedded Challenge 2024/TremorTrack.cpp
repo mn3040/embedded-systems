@@ -1,15 +1,11 @@
 #include <Adafruit_CircuitPlayground.h>
 #include "arduinoFFT.h"
 
-#define MIN_TREMOR_DURATION 300000 // originally 3000 milliseconds -> actual tremor has 300000 milliseconds
+#define MIN_TREMOR_DURATION 3000UL // tremor must persist for 3 seconds (3000 ms) before it is confirmed
 
 /*
-DISCLAIMER:
-IF THE TESTER DOES NOT CHANGE THE CODE TO THE ORIGINAL VALUES
-THE CODE WILL NOT RUN AS IT TAKES UP TOO MUCH MEMORY
-
-MAKE THE FOLLOWING CHANGE TO ALLOW THE CODE TO WORK:
- -> change the sample size to 64
+NOTE: SAMPLE_SIZE is 64. 256 samples need 2 KB for the FFT buffers alone, which does not
+fit in the ATmega32U4's 2.5 KB of RAM alongside the rest of the program.
 
 -> turn the switch on to begin data collection (should make a beep noise)
 -> turn the switch off to stop data collection (should make a different noise)
@@ -21,12 +17,13 @@ MAKE THE FOLLOWING CHANGE TO ALLOW THE CODE TO WORK:
    (should beep three times before lighting up)
 */
 
-const uint16_t SAMPLE_SIZE = 256; // // originally 64 samples -> actual application will have 256 samples
+const uint16_t SAMPLE_SIZE = 64; // must be a power of 2; 256 does not fit in RAM
 const float SAMPLING_FREQUENCY = 100.0;
 
 float realData[SAMPLE_SIZE];
 float imagData[SAMPLE_SIZE] = {0};
-float magnitudes[SAMPLE_SIZE / 2];
+const uint8_t CALIBRATION_WINDOWS = 8; // FFT windows (~0.64 s each) used to learn the baseline
+float magnitudes[CALIBRATION_WINDOWS];
 int magnitudeIndex = 0;
 bool collectingData = false;
 bool dataCollected = false;
@@ -47,6 +44,7 @@ void collectAccelerometerData();
 void processFFT();
 void determineTremorPresence(float frequency, float magnitude);
 void adjustThreshold();
+void finalizeThresholds();
 void checkSwitchAndToggleCollection();
 void displaySeverity(int severity);
 void manageTremorConfirmation();
@@ -85,12 +83,17 @@ void collectAccelerometerData() {
   for (int i = 0; i < SAMPLE_SIZE; i++) {
     while (micros() - lastMicros < period); // wait for the next sample period
     lastMicros += period;
-    realData[i] = sqrt(pow(CircuitPlayground.motionX(), 2) + pow(CircuitPlayground.motionY(), 2) + pow(CircuitPlayground.motionZ(), 2));
+    float x = CircuitPlayground.motionX();
+    float y = CircuitPlayground.motionY();
+    float z = CircuitPlayground.motionZ();
+    realData[i] = sqrt(x * x + y * y + z * z);
     imagData[i] = 0;
   }
 }
 
 void processFFT() {
+  // remove gravity (~9.8 m/s^2 DC offset) so it does not leak into the low-frequency bins
+  fft.dcRemoval();
   fft.windowing(FFT_WIN_TYP_HANN, FFT_FORWARD, true);
   fft.compute(FFT_FORWARD);
   fft.complexToMagnitude();
@@ -122,31 +125,53 @@ void checkSwitchAndToggleCollection() {
     } else {
       CircuitPlayground.playTone(1000, 200);
       delay(100);
+      // switch turned off before calibration finished: use what was collected so far
+      if (!dataCollected) {
+        finalizeThresholds();
+      }
       dataCollected = true;
     }
   }
 }
 
 void adjustThreshold() {
-  if (magnitudeIndex < (SAMPLE_SIZE * (8/10))) {
+  if (magnitudeIndex < CALIBRATION_WINDOWS) {
     magnitudes[magnitudeIndex++] = peakMagnitude;
-  } else {
-    float sum = 0, sumSq = 0;
+  }
+  if (magnitudeIndex >= CALIBRATION_WINDOWS) {
+    finalizeThresholds();
+    collectingData = false;
+    dataCollected = true;
+  }
+}
+
+// compute thresholds from the calibration windows collected so far
+void finalizeThresholds() {
+  if (magnitudeIndex < 2) {
+    return; // not enough data: keep the current/default thresholds
+  }
+
+  float sum = 0, sumSq = 0;
   for (int i = 0; i < magnitudeIndex; i++) {
     sum += magnitudes[i];
     sumSq += magnitudes[i] * magnitudes[i];
   }
   float mean = sum / magnitudeIndex;
-  float stddev = sqrt((sumSq / magnitudeIndex) - (mean * mean));
+  float variance = (sumSq / magnitudeIndex) - (mean * mean);
+  if (variance < 0) {
+    variance = 0; // float rounding can make this slightly negative -> sqrt would give NaN
+  }
+  float stddev = sqrt(variance);
+  // a perfectly still baseline gives stddev ~ 0, which would flag any noise as a tremor
+  const float MIN_STDDEV = 0.05;
+  if (stddev < MIN_STDDEV) {
+    stddev = MIN_STDDEV;
+  }
 
   mildThreshold = mean + stddev;
   moderateThreshold = mean + 2 * stddev;
   severeThreshold = mean + 3 * stddev;
   threshold = mean + 2 * stddev;
-
-  collectingData = false;
-  dataCollected = true;
-  }
 }
 
 
@@ -172,6 +197,8 @@ void determineTremorPresence(float frequency, float magnitude) {
                 tremorOngoing = true;
                 tremorStartTime = currentMillis;
                 lastSeverity = currentSeverity;
+            } else if (currentSeverity > lastSeverity) {
+                lastSeverity = currentSeverity; // report the worst severity seen during this tremor
             }
             uint32_t color = 0xFFFFFF;
             for (int i = 0; i < 10; i++) {
@@ -233,4 +260,4 @@ void displaySeverity(int severity) {
 
   delay(500);
   CircuitPlayground.clearPixels();
-}
+}

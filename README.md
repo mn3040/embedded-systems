@@ -93,7 +93,7 @@ The PWM control code uses a potentiometer to control the frequency of a PWM sign
 
 - Ensure all connections are secure.
 - Verify the correct pin assignments.
-- If the code takes up too much memory, reduce the sample size as indicated in the comments.
+- The tremor detection code uses a sample size of 64 so it fits in the Circuit Playground's RAM. If you change `SAMPLE_SIZE`, keep it a power of 2; 256 is too large for the board's memory.
 
 ## License
 This project is licensed under the MIT License - see the LICENSE file for details.
