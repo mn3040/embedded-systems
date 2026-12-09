@@ -251,3 +251,159 @@ reversed: **`memcmp` makes it easy to attack; constant-time comparison prevents 
 - Q5: get the direction right (`memcmp` = leaky), then give the nonce nuance.
 - Q1: separate "unkeyed hash" (anyone forges) from "naive keyed hash" (length extension).
 - Q2/Q4: name the concrete attack (precompute, rollback, reflection walk-through), not just the flaw.
+
+---
+
+## Session 3A: Embedded Plumbing, taught alongside milestone M3 (2026-12-09)
+
+EEPROM wear and power-loss-safe writes are Session 3B, taught alongside M4.
+
+### Key takeaways
+1. **UART vs. USB CDC:** a UART is real wires, and its baud rate is real bit timing. USB CDC is a
+   virtual serial port: the "baud" is just a number passed along, and the data travels in USB
+   packets. Only the UART gives a logic analyzer something to decode.
+2. **Baud error comes from integer division.** The USART divides the CPU clock by a whole
+   number, so at 8 MHz you get 38,462 for 38400 (+0.2%) but 111,111 for 115200 (-3.5%). The
+   receiver samples each bit near its middle. The timing error grows over the 10 bits of a
+   character, and both ends together can only be about ±2% apart.
+3. **Framing turns a byte stream back into messages:** a start byte, a length checked before
+   anything is buffered, a CRC, and an inter-byte timeout.
+4. **CRC and MAC answer different questions.** CRC asks "did noise change this?" It is linear and
+   public, so anyone can recompute it. MAC asks "did a key holder send exactly this?"
+5. **Watchdog:** pet it only from code that proves the main loop is making progress. Choose the
+   timeout well above the slowest legitimate operation, with margin for the watchdog's
+   inaccurate 128 kHz oscillator.
+6. **Lost acknowledgement:** if the reply to a state-changing request is lost, resolve it by
+   reading authenticated state again, never by blindly resending.
+
+### Sources
+- ATmega32u4 datasheet (Atmel 7766): USART chapter (baud rate equations, "Examples of Baud Rate
+  Setting" table, asynchronous receiver error tolerance); "Watchdog Timer" section
+- USB-IF CDC 1.2 specification, PSTN subclass (SET_LINE_CODING, SET_CONTROL_LINE_STATE)
+- CRC-16/CCITT-FALSE parameters: reveng "Catalogue of parametrised CRC algorithms"
+- RFC 2104 (HMAC); project code: `frame.c`, `cart.c`, `main.cpp` (`feed_watchdog`),
+  `host/cartproto.py` (`Printer.print_job`)
+
+### Q&A
+
+**Q1. Your ATmega32u4 runs at 8 MHz. Why 38400 baud and not 115200? What symptom would you see at
+115200, and how would you confirm the cause on a logic analyzer?**
+
+*My answer:* The higher baud rate led to higher baud error; on a logic analyzer it won't capture
+the signals cleanly.
+
+*Correction / model answer:* The conclusion is right, but the error is in the **chip**, not the
+analyzer:
+- **Cause:** the USART baud rate is `f_CPU / (8 × (UBRR + 1))` in double-speed mode, and UBRR must be
+  a whole number. For 115200 the closest value gives 111,111 baud, which is 3.5% slow. For 38400
+  it gives 38,462, which is 0.2% off. The receiver re-syncs on each start bit and then samples
+  every bit near its middle. A 3.5% error builds up to about a third of a bit by the stop bit,
+  and the tolerance between both ends is about ±2%.
+- **Symptom:** errors that come and go, not a dead link. Some characters arrive garbled or with
+  framing errors; whether a byte fails depends on its bit pattern and on the other side's clock.
+  In this project you would see the CRC-error counter rise in the debug status line, and
+  printer timeouts.
+- **How to confirm:** even a cheap logic analyzer sampling at 24 MHz captures the signal
+  perfectly. Measure one bit's width on the board's TX line: about 9.0 µs instead of the expected
+  8.68 µs (1/115200). The analyzer's decoder, set to exactly 115200, shows framing errors on the
+  same bytes.
+
+**Q2. Every frame has a CRC-16, and the payload has an HMAC tag. An interviewer says that's
+redundant. Defend keeping both, and say what breaks if you drop each one.**
+
+*My answer:* The CRC isn't a security layer but a link layer. They're two different checks: the
+CRC catches timing glitches on the wire, and the MAC is the security layer.
+
+*Correction / model answer:* Right idea. Now add **what breaks**, which is what the question asked:
+- **Drop the MAC:** CRC-16 is linear with a public polynomial, so anyone can change `delta` and
+  recompute the CRC. Every forgery and tamper attack goes through.
+- **Drop the CRC:** the MAC would still catch noise, but at a cost:
+  1. Each noisy frame costs about 95 ms of HMAC before it is rejected, instead of being dropped
+     cheaply as it arrives.
+  2. A noise-damaged CONSUME is reported as `BAD_TAG` **and burns the session's nonce**, so line
+     noise looks like an attack and forces a new handshake.
+  3. PING and CHALLENGE carry no MAC at all, so nothing would catch noise in them.
+- Bonus point: keeping the two separate lets you tell **noise** (the CRC-error counter) apart
+  from **attack** (the BAD_TAG counter). That is useful for tamper detection.
+
+**Q3. The printer sends CONSUME and gets no reply within 500 ms. Why must it *not* simply resend
+the same frame? What does it do instead, and why can it trust the answer?**
+
+*My answer:* It increments and sends; you can trust it.
+
+*Correction / model answer:* This is the opposite of the design. Two reasons resending fails:
+1. **It can't work.** The cartridge burns Nk on *any* CONSUME, so the same frame gets
+   `NO_SESSION`.
+2. **It can be wrong.** You don't know whether the request or the reply was lost. If the
+   cartridge already committed, re-sending under a new session charges the ink **twice**.
+
+What the printer does instead: **re-authenticate** with a new CHALLENGE and read `used` from the
+AUTH reply, then compare:
+- `used == before + delta`: the cartridge committed and only the reply was lost. Done.
+- `used == before`: nothing happened. Spend again in the new session.
+- Anything else: a protocol error.
+
+It can trust that value because `used` is inside tag1, a MAC keyed with K_auth over the
+printer's *fresh* Np, so it is authentic and current, not a replay. This is the general rule:
+resolve uncertainty by reading authenticated state. Code: `Printer.print_job`; test:
+`test_lost_ack_does_not_double_count`.
+
+**Q4. Noise turns a frame's LEN byte from 18 into 64. Walk through the parser byte by byte, and
+explain how the next frame still gets through.**
+
+*My answer:* (not answered; walked through together)
+
+*Model answer:*
+1. SOF and TYPE are normal. LEN = 64 passes the length check (64 ≤ `FRAME_MAX_PAYLOAD`), so the
+   parser enters PAYLOAD and expects 64 bytes.
+2. The real frame has only 18 payload bytes plus 2 CRC bytes left, so all 20 are stored as
+   "payload" (idx = 20 of 64).
+3. The printer is now waiting for a reply, so the line goes quiet. After 50 ms with no byte,
+   `fp_poll` sees the gap exceed `FRAME_TIMEOUT_MS`, increments `err_timeout`, and resets to
+   WAIT_SOF. No reply is sent.
+4. The printer's 500 ms timeout fires. The link layer resends a CHALLENGE, or `print_job` takes
+   the re-authenticate path for a CONSUME. The new frame arrives while the parser is in WAIT_SOF
+   and goes through.
+
+Edge cases:
+- If LEN were corrupted to 200, it would be rejected *at the length state*, before any byte is
+  buffered.
+- If the next frame arrived within 50 ms, its bytes would fill the 64-byte "payload", the CRC
+  would fail, and the parser would resync on the following SOF. Two frames are lost, and the
+  parser never gets stuck.
+- Even if the payload length matched by chance, the CRC covers LEN, so the frame would fail
+  the CRC.
+
+**Q5. You pet the watchdog from a 1 ms timer interrupt "so it never fires by accident." What's
+wrong with that? How did you choose 1 s, and what happens to uploads if you're careless about
+where you pet it?**
+
+*My answer:* (not answered; walked through together)
+
+*Model answer:*
+- **What's wrong:** the timer interrupt keeps firing when the main loop is stuck (an infinite
+  loop, waiting forever on a peripheral, a corrupted state machine). The watchdog then never
+  resets the chip, so it gives no protection at all. Pet it from the main loop, at a point that
+  proves the loop is making progress. In larger systems, every task checks in first and a
+  supervisor pets the watchdog only if all of them did.
+- **Choosing 1 s:**
+  1. The slowest legitimate loop iteration is about 118 ms (the HMAC for CHALLENGE) plus sending
+     the reply.
+  2. The watchdog's 128 kHz oscillator drifts with voltage and temperature, so it needs a wide
+     margin.
+  3. The timeouts come in fixed steps (15 ms up to 8 s).
+
+  1 s is about 8× the worst case and still recovers quickly.
+- **Uploads:** Arduino uploads work by opening the USB port at 1200 baud, which arms the watchdog
+  for 120 ms so the chip resets into the bootloader. A loop that keeps petting the watchdog
+  cancels that reset, so the upload can't find the bootloader. The fix is in `feed_watchdog()`:
+  stop petting once the port is at 1200 baud with DTR low. The manual fallback is a double-tap
+  of reset.
+
+### Weak spots to revisit
+- Q1: put the cause in the **device's clock divider**, not the measuring tool, and give the numbers
+  (111,111 vs 115,200, ±2% tolerance).
+- Q2: answer the "what breaks if you drop each" part. That is where the marks are.
+- Q3: **never blindly resend a state-changing request**; re-authenticate and read authenticated
+  state. Practise saying the three-way comparison out loud.
+- Q4/Q5: redo them unaided after rereading `frame.c` and `feed_watchdog()`.
