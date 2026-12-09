@@ -1,0 +1,104 @@
+# CI for device-auth: the same test levels as scripts/test_all.sh, plus mutation testing.
+# Hardware-in-the-loop tests (--port) cannot run here; they stay a local step.
+name: device-auth CI
+
+on:
+  push:
+    paths:
+      - "device-auth/**"
+      - ".github/workflows/device-auth-ci.yml"
+  pull_request:
+    paths:
+      - "device-auth/**"
+      - ".github/workflows/device-auth-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: device-auth
+
+jobs:
+  firmware:
+    name: Unity (host + simavr) and AVR build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # PlatformIO downloads toolchains (avr-gcc, simavr, Arduino core) into ~/.platformio
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('device-auth/firmware/platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: "[1] Unit tests on the host (Unity, ASan + UBSan)"
+        working-directory: device-auth/firmware
+        run: pio test -e native
+
+      - name: "[1b] Unit tests as AVR machine code in simavr (ATmega32u4)"
+        working-directory: device-auth/firmware
+        run: pio test -e avrsim
+
+      - name: "[2] Firmware build for the ATmega32u4"
+        working-directory: device-auth/firmware
+        run: |
+          pio run -e device | tee build.log
+          {
+            echo "### ATmega32u4 firmware size"
+            echo '```'
+            grep -E "RAM:|Flash:" build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware image
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-atmega32u4
+          path: |
+            device-auth/firmware/.pio/build/device/firmware.hex
+            device-auth/firmware/.pio/build/device/firmware.elf
+
+  host:
+    name: Host tests (pytest, differential vs OpenSSL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: pip install pytest
+      - name: "[3] Host tests"
+        run: python -m pytest -q host/tests
+
+  mutation:
+    name: Mutation testing (do the tests catch planted bugs?)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('device-auth/firmware/platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Run mutants
+        run: python scripts/mutation_test.py
